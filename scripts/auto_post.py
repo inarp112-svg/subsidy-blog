@@ -12,9 +12,10 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 
 POSTED_IDS_PATH = "data/posted_ids.json"
 POSTS_DIR = "content/posts"
-MAX_POSTS_PER_RUN = 5   # 1회 실행당 발행할 글 개수
-PER_PAGE = 100          # 한 번에 조회할 공고 수
-MAX_PAGES = 200         # 무한 루프 방지용 최대 페이지 제한
+MAX_POSTS_PER_RUN = 5       # 1회 실행당 발행할 글 개수
+PER_PAGE = 100              # 한 번에 조회할 공고 수
+MAX_PAGES = 200             # 무한 루프 방지용 최대 페이지 제한
+MAX_CONSECUTIVE_ERRORS = 3  # 연속 실패 시 즉시 종료 기준
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
@@ -90,7 +91,8 @@ draft: false
 4. 원본 데이터에 없는 금액, 날짜, 조건, 신설 연도를 절대 지어내지 마세요.
 """
     bt = "`" * 3
-    for attempt in range(3):
+    max_attempts = 2
+    for attempt in range(max_attempts):
         try:
             response = client.models.generate_content(
                 model="gemini-3.6-flash",
@@ -102,9 +104,11 @@ draft: false
             text = re.sub(r"\{:[^}]*\}", "", text)
             return text.strip()
         except Exception as e:
-            if "503" in str(e) and attempt < 2:
-                print(f"서버 혼잡(503) 감지, 15초 후 재시도합니다... ({attempt + 1}/3)")
-                time.sleep(15)
+            err_str = str(e)
+            if ("503" in err_str or "429" in err_str or "UNAVAILABLE" in err_str) and attempt < max_attempts - 1:
+                wait_sec = 10 * (attempt + 1)
+                print(f"서버 혼잡 감지, {wait_sec}초 후 재시도합니다... ({attempt + 1}/{max_attempts})", flush=True)
+                time.sleep(wait_sec)
             else:
                 raise e
 
@@ -118,17 +122,26 @@ def main():
 
     count = 0
     page = 1
+    consecutive_errors = 0
 
     while count < MAX_POSTS_PER_RUN and page <= MAX_PAGES:
-        print(f"보조금24 API {page}페이지 조회 중...")
-        items = fetch_subsidies(page=page, per_page=PER_PAGE)
+        if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
+            print("연속 오류가 발생하여 작업을 조기 종료합니다.", flush=True)
+            break
+
+        print(f"보조금24 API {page}페이지 조회 중...", flush=True)
+        try:
+            items = fetch_subsidies(page=page, per_page=PER_PAGE)
+        except Exception as e:
+            print(f"보조금24 API 조회 오류({page}페이지): {e}", flush=True)
+            break
 
         if not items:
-            print("조회할 수 있는 모든 공고를 확인했습니다.")
+            print("조회할 수 있는 모든 공고를 확인했습니다.", flush=True)
             break
 
         for item in items:
-            if count >= MAX_POSTS_PER_RUN:
+            if count >= MAX_POSTS_PER_RUN or consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
                 break
 
             service_id = item.get("서비스ID")
@@ -138,24 +151,31 @@ def main():
             if not item.get("지원내용") or len(item.get("지원내용", "")) < 15:
                 continue
 
-            md_content = generate_markdown_post(item)
-            date_prefix = datetime.now().strftime("%Y-%m-%d")
-            slug = sanitize_filename(item.get("서비스명", service_id))
-            filename = f"{date_prefix}-{slug}-{service_id}.md"
+            try:
+                md_content = generate_markdown_post(item)
+                date_prefix = datetime.now().strftime("%Y-%m-%d")
+                slug = sanitize_filename(item.get("서비스명", service_id))
+                filename = f"{date_prefix}-{slug}-{service_id}.md"
 
-            with open(os.path.join(POSTS_DIR, filename), "w", encoding="utf-8") as f:
-                f.write(md_content)
+                with open(os.path.join(POSTS_DIR, filename), "w", encoding="utf-8") as f:
+                    f.write(md_content)
 
-            posted_ids.append(service_id)
-            posted_set.add(service_id)
-            save_posted_ids(posted_ids)
+                posted_ids.append(service_id)
+                posted_set.add(service_id)
+                save_posted_ids(posted_ids)
 
-            count += 1
-            print(f"발행 완료 ({count}/{MAX_POSTS_PER_RUN}): {filename}")
+                count += 1
+                consecutive_errors = 0
+                print(f"발행 완료 ({count}/{MAX_POSTS_PER_RUN}): {filename}", flush=True)
+                time.sleep(3)
+            except Exception as e:
+                consecutive_errors += 1
+                print(f"[{service_id}] 글 생성 실패 ({consecutive_errors}/{MAX_CONSECUTIVE_ERRORS}): {e}", flush=True)
+                continue
 
         page += 1
 
-    print(f"작업 종료: 총 {count}개의 새 글을 발행했습니다.")
+    print(f"작업 종료: 총 {count}개의 새 글을 발행했습니다.", flush=True)
 
 if __name__ == "__main__":
     main()
